@@ -8,6 +8,7 @@ import { createClient } from "@supabase/supabase-js";
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
 const db = createClient(SUPABASE_URL, SUPABASE_KEY);
+const ADMIN_PASSWORD = import.meta.env.VITE_ADMIN_PASSWORD || "pickle@123";
 
 const FONTS = `@import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@400;600;700;800;900&family=Barlow:wght@400;500;600&display=swap');`;
 
@@ -230,6 +231,13 @@ function GlobalCSS() {
       .press { transition: transform .1s; }
       .press:active { transform: scale(.96); }
       .tab-btn:active { transform: scale(.91); }
+      @keyframes shake {
+        0%, 100% { transform: translateX(0); }
+        20% { transform: translateX(-8px); }
+        40% { transform: translateX(8px); }
+        60% { transform: translateX(-6px); }
+        80% { transform: translateX(6px); }
+      }
     `}</style>
   );
 }
@@ -1777,6 +1785,130 @@ function SpotlightCard({ icon, label, name, av, detail, accent, accentLight }) {
 }
 
 /* ══════════════════════════════════════════════
+   ADMIN LOCK SCREEN
+══════════════════════════════════════════════ */
+function AdminLock({ onUnlock }) {
+  const [pw, setPw] = useState("");
+  const [err, setErr] = useState("");
+  const [shaking, setShaking] = useState(false);
+
+  const submit = () => {
+    if (pw === ADMIN_PASSWORD) {
+      onUnlock();
+    } else {
+      setErr("Wrong password");
+      setPw("");
+      setShaking(true);
+      setTimeout(() => setShaking(false), 500);
+    }
+  };
+
+  return (
+    <div
+      style={{
+        padding: "60px 24px",
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+      }}
+    >
+      <div
+        style={{
+          width: 80,
+          height: 80,
+          borderRadius: "50%",
+          background: C.primaryLight,
+          border: `2px solid ${C.primary}33`,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          fontSize: 36,
+          marginBottom: 20,
+        }}
+      >
+        🔒
+      </div>
+      <div
+        style={{
+          fontFamily: "'Barlow Condensed'",
+          fontWeight: 900,
+          fontSize: 22,
+          color: C.text,
+          marginBottom: 6,
+        }}
+      >
+        ADMIN ACCESS REQUIRED
+      </div>
+      <div
+        style={{
+          fontSize: 13,
+          color: C.textSub,
+          marginBottom: 24,
+          textAlign: "center",
+          lineHeight: 1.5,
+        }}
+      >
+        Enter the admin password to log matches and manage players.
+      </div>
+      <div
+        style={{
+          width: "100%",
+          maxWidth: 280,
+          animation: shaking ? "shake .4s ease" : "none",
+        }}
+      >
+        <input
+          type="password"
+          value={pw}
+          onChange={(e) => {
+            setPw(e.target.value);
+            setErr("");
+          }}
+          onKeyDown={(e) => e.key === "Enter" && submit()}
+          placeholder="Password"
+          style={{ textAlign: "center", marginBottom: 10, fontSize: 16 }}
+        />
+        <button
+          className="press"
+          onClick={submit}
+          style={{
+            width: "100%",
+            background: C.primary,
+            color: C.white,
+            borderRadius: 12,
+            padding: "14px",
+            fontFamily: "'Barlow Condensed'",
+            fontWeight: 900,
+            fontSize: 18,
+            letterSpacing: "0.08em",
+            boxShadow: `0 4px 14px ${C.primary}44`,
+          }}
+        >
+          UNLOCK
+        </button>
+        {err && (
+          <div
+            style={{
+              background: C.redLight,
+              border: `1.5px solid ${C.red}55`,
+              borderRadius: 10,
+              padding: "8px 14px",
+              fontSize: 13,
+              color: C.red,
+              fontWeight: 500,
+              marginTop: 10,
+              textAlign: "center",
+            }}
+          >
+            ⚠ {err}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ══════════════════════════════════════════════
    BOTTOM NAV
 ══════════════════════════════════════════════ */
 const TABS = [
@@ -1788,7 +1920,7 @@ const TABS = [
   { id: "players", icon: "👥", label: "Players" },
 ];
 
-function BottomNav({ tab, setTab }) {
+function BottomNav({ tab, setTab, isAdmin }) {
   return (
     <div
       style={{
@@ -1843,9 +1975,22 @@ function BottomNav({ tab, setTab }) {
                 fontSize: 18,
                 transform: active ? "scale(1.18)" : "scale(1)",
                 transition: "transform .15s",
+                position: "relative",
               }}
             >
               {t.icon}
+              {!isAdmin && (t.id === "log" || t.id === "players") && (
+                <span
+                  style={{
+                    position: "absolute",
+                    top: -4,
+                    right: -8,
+                    fontSize: 8,
+                  }}
+                >
+                  🔒
+                </span>
+              )}
             </div>
             <div
               style={{
@@ -1874,6 +2019,19 @@ export default function App() {
   const [matches, setMatches] = useState([]);
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState({ msg: "", type: "success" });
+  const [isAdmin, setIsAdmin] = useState(
+    () => sessionStorage.getItem("picklerank_admin") === "1",
+  );
+
+  const unlockAdmin = () => {
+    setIsAdmin(true);
+    sessionStorage.setItem("picklerank_admin", "1");
+  };
+
+  const lockAdmin = () => {
+    setIsAdmin(false);
+    sessionStorage.removeItem("picklerank_admin");
+  };
 
   const showToast = (msg, type = "success") => {
     setToast({ msg, type });
@@ -1889,6 +2047,10 @@ export default function App() {
     if (ms) setMatches(ms);
     setLoading(false);
   }, []);
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [tab]);
 
   useEffect(() => {
     fetchAll();
@@ -1958,22 +2120,53 @@ export default function App() {
               <span style={{ color: C.text }}>RANK</span>
             </span>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            {/* Live dot */}
-            <div
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <div
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: "50%",
+                  background: loading ? C.yellow : C.green,
+                  boxShadow: loading ? "none" : `0 0 5px ${C.green}88`,
+                }}
+              />
+              <span
+                style={{ fontSize: 11, color: C.textMuted, fontWeight: 500 }}
+              >
+                {loading
+                  ? "Connecting…"
+                  : `${players.length}p · ${matches.length}g · Live`}
+              </span>
+            </div>
+            <button
+              onClick={isAdmin ? lockAdmin : () => setTab("log")}
+              className="press"
               style={{
-                width: 7,
-                height: 7,
-                borderRadius: "50%",
-                background: loading ? C.yellow : C.green,
-                boxShadow: loading ? "none" : `0 0 5px ${C.green}88`,
+                background: isAdmin ? C.greenLight : C.surface,
+                border: `1.5px solid ${isAdmin ? C.green + "55" : C.cardBorder}`,
+                borderRadius: 8,
+                padding: "5px 9px",
+                fontSize: 14,
+                display: "flex",
+                alignItems: "center",
+                gap: 4,
               }}
-            />
-            <span style={{ fontSize: 11, color: C.textMuted, fontWeight: 500 }}>
-              {loading
-                ? "Connecting…"
-                : `${players.length}p · ${matches.length}g · Live`}
-            </span>
+              title={isAdmin ? "Lock admin" : "Unlock admin"}
+            >
+              <span>{isAdmin ? "🔓" : "🔒"}</span>
+              <span
+                style={{
+                  fontSize: 10,
+                  fontFamily: "'Barlow Condensed'",
+                  fontWeight: 700,
+                  color: isAdmin ? C.green : C.textMuted,
+                  letterSpacing: "0.06em",
+                }}
+              >
+                {isAdmin ? "ADMIN" : "LOCKED"}
+              </span>
+            </button>
           </div>
         </div>
 
@@ -2011,26 +2204,32 @@ export default function App() {
               {tab === "history" && (
                 <TabHistory matches={matches} players={players} />
               )}
-              {tab === "log" && (
-                <TabLogMatch
-                  players={players}
-                  onRefresh={fetchAll}
-                  showToast={showToast}
-                />
-              )}
-              {tab === "players" && (
-                <TabPlayers
-                  players={players}
-                  matches={matches}
-                  onRefresh={fetchAll}
-                  showToast={showToast}
-                />
-              )}
+              {tab === "log" &&
+                (isAdmin ? (
+                  <TabLogMatch
+                    players={players}
+                    onRefresh={fetchAll}
+                    showToast={showToast}
+                  />
+                ) : (
+                  <AdminLock onUnlock={unlockAdmin} />
+                ))}
+              {tab === "players" &&
+                (isAdmin ? (
+                  <TabPlayers
+                    players={players}
+                    matches={matches}
+                    onRefresh={fetchAll}
+                    showToast={showToast}
+                  />
+                ) : (
+                  <AdminLock onUnlock={unlockAdmin} />
+                ))}
             </>
           )}
         </div>
 
-        <BottomNav tab={tab} setTab={setTab} />
+        <BottomNav tab={tab} setTab={setTab} isAdmin={isAdmin} />
       </div>
     </>
   );
