@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { createClient } from "@supabase/supabase-js";
 
 /* ╔══════════════════════════════════════════════╗
@@ -52,6 +52,58 @@ const makeInitials = (name) =>
     .join("")
     .toUpperCase()
     .padEnd(2, name[1]?.toUpperCase() ?? "X");
+
+/**
+ * Replay all matches chronologically to derive elo, wins, losses,
+ * streak, pt_for, pt_against — the matches table is the single source of truth.
+ */
+const derivePlayerStats = (rawPlayers, matches) => {
+  const stats = {};
+  rawPlayers.forEach((p) => {
+    stats[p.id] = {
+      elo: 1200,
+      wins: 0,
+      losses: 0,
+      streak: 0,
+      pt_for: 0,
+      pt_against: 0,
+    };
+  });
+
+  const sorted = [...matches].sort(
+    (a, b) => new Date(a.played_at) - new Date(b.played_at) || a.id - b.id,
+  );
+
+  sorted.forEach((m) => {
+    const sa = [stats[m.t1p1], stats[m.t1p2]];
+    const sb = [stats[m.t2p1], stats[m.t2p2]];
+    if (sa.some((s) => !s) || sb.some((s) => !s)) return;
+
+    const avgA = (sa[0].elo + sa[1].elo) / 2;
+    const avgB = (sb[0].elo + sb[1].elo) / 2;
+    const expA = 1 / (1 + Math.pow(10, (avgB - avgA) / 400));
+    const deltaA = Math.round(K * ((m.winner === 1 ? 1 : 0) - expA));
+    const deltaB = Math.round(K * ((m.winner === 2 ? 1 : 0) - (1 - expA)));
+
+    sa.forEach((s) => {
+      s.elo = Math.max(100, s.elo + deltaA);
+      if (m.winner === 1) { s.wins++; s.streak++; }
+      else { s.losses++; s.streak = 0; }
+      s.pt_for += m.score1;
+      s.pt_against += m.score2;
+    });
+
+    sb.forEach((s) => {
+      s.elo = Math.max(100, s.elo + deltaB);
+      if (m.winner === 2) { s.wins++; s.streak++; }
+      else { s.losses++; s.streak = 0; }
+      s.pt_for += m.score2;
+      s.pt_against += m.score1;
+    });
+  });
+
+  return rawPlayers.map((p) => ({ ...p, ...stats[p.id] }));
+};
 
 /* ── Avatar ── */
 function Avatar({ av = "??", size = 40, ring = false }) {
@@ -701,7 +753,9 @@ function TabChemistry({ matches, players }) {
     add(m.t1p1, m.t1p2, m.winner === 1);
     add(m.t2p1, m.t2p2, m.winner === 2);
   });
-  const sorted = Object.values(pairs).sort((a, b) => b.total - a.total);
+  const sorted = Object.values(pairs).sort(
+    (a, b) => b.wins / b.total - a.wins / a.total || b.total - a.total,
+  );
 
   return (
     <div style={{ padding: "16px 16px 28px" }}>
@@ -868,21 +922,6 @@ function TabLogMatch({ players, onRefresh, showToast }) {
       const winner = n1 > n2 ? 1 : 2;
       const [pid1, pid2, pid3, pid4] = ids.map(Number);
 
-      // Fetch current player ELOs
-      const { data: ps, error: fetchErr } = await db
-        .from("players")
-        .select("id,elo,wins,losses,streak,pt_for,pt_against")
-        .in("id", [pid1, pid2, pid3, pid4]);
-      if (fetchErr) throw fetchErr;
-
-      const byId = Object.fromEntries(ps.map((p) => [p.id, p]));
-      const avgA = (byId[pid1].elo + byId[pid2].elo) / 2;
-      const avgB = (byId[pid3].elo + byId[pid4].elo) / 2;
-      const expA = 1 / (1 + Math.pow(10, (avgB - avgA) / 400));
-      const deltaA = Math.round(K * ((winner === 1 ? 1 : 0) - expA));
-      const deltaB = Math.round(K * ((winner === 2 ? 1 : 0) - (1 - expA)));
-
-      // Insert match
       const { error: matchErr } = await db.from("matches").insert({
         t1p1: pid1,
         t1p2: pid2,
@@ -894,49 +933,13 @@ function TabLogMatch({ players, onRefresh, showToast }) {
       });
       if (matchErr) throw matchErr;
 
-      // Update team A players
-      await Promise.all(
-        [pid1, pid2].map((id) => {
-          const p = byId[id];
-          return db
-            .from("players")
-            .update({
-              elo: Math.max(100, p.elo + deltaA),
-              wins: winner === 1 ? p.wins + 1 : p.wins,
-              losses: winner === 1 ? p.losses : p.losses + 1,
-              streak: winner === 1 ? (p.streak ?? 0) + 1 : 0,
-              pt_for: (p.pt_for ?? 0) + n1,
-              pt_against: (p.pt_against ?? 0) + n2,
-            })
-            .eq("id", id);
-        }),
-      );
-
-      // Update team B players
-      await Promise.all(
-        [pid3, pid4].map((id) => {
-          const p = byId[id];
-          return db
-            .from("players")
-            .update({
-              elo: Math.max(100, p.elo + deltaB),
-              wins: winner === 2 ? p.wins + 1 : p.wins,
-              losses: winner === 2 ? p.losses : p.losses + 1,
-              streak: winner === 2 ? (p.streak ?? 0) + 1 : 0,
-              pt_for: (p.pt_for ?? 0) + n2,
-              pt_against: (p.pt_against ?? 0) + n1,
-            })
-            .eq("id", id);
-        }),
-      );
-
       setT1p1("");
       setT1p2("");
       setT2p1("");
       setT2p2("");
       setS1("");
       setS2("");
-      showToast("Match logged! ELO updated for all 4 players.");
+      showToast("Match logged!");
       await onRefresh();
     } catch (e) {
       setErr(e.message || "Something went wrong. Try again.");
@@ -1208,12 +1211,6 @@ function TabPlayers({ players, matches, onRefresh, showToast }) {
     const { error } = await db.from("players").insert({
       name: n,
       av: makeInitials(n),
-      elo: 1200,
-      wins: 0,
-      losses: 0,
-      streak: 0,
-      pt_for: 0,
-      pt_against: 0,
     });
     if (error) {
       setErr(error.message);
@@ -2019,6 +2016,12 @@ export default function App() {
   const [matches, setMatches] = useState([]);
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState({ msg: "", type: "success" });
+
+  const enrichedPlayers = useMemo(
+    () => derivePlayerStats(players, matches),
+    [players, matches],
+  );
+
   const [isAdmin, setIsAdmin] = useState(
     () => sessionStorage.getItem("picklerank_admin") === "1",
   );
@@ -2040,7 +2043,7 @@ export default function App() {
 
   const fetchAll = useCallback(async () => {
     const [{ data: ps }, { data: ms }] = await Promise.all([
-      db.from("players").select("*").order("elo", { ascending: false }),
+      db.from("players").select("*").order("name"),
       db.from("matches").select("*").order("played_at", { ascending: false }),
     ]);
     if (ps) setPlayers(ps);
@@ -2192,22 +2195,24 @@ export default function App() {
             <>
               {tab === "home" && (
                 <TabOverview
-                  players={players}
+                  players={enrichedPlayers}
                   matches={matches}
                   setTab={setTab}
                 />
               )}
-              {tab === "leaderboard" && <TabLeaderboard players={players} />}
+              {tab === "leaderboard" && (
+                <TabLeaderboard players={enrichedPlayers} />
+              )}
               {tab === "chemistry" && (
-                <TabChemistry matches={matches} players={players} />
+                <TabChemistry matches={matches} players={enrichedPlayers} />
               )}
               {tab === "history" && (
-                <TabHistory matches={matches} players={players} />
+                <TabHistory matches={matches} players={enrichedPlayers} />
               )}
               {tab === "log" &&
                 (isAdmin ? (
                   <TabLogMatch
-                    players={players}
+                    players={enrichedPlayers}
                     onRefresh={fetchAll}
                     showToast={showToast}
                   />
@@ -2217,7 +2222,7 @@ export default function App() {
               {tab === "players" &&
                 (isAdmin ? (
                   <TabPlayers
-                    players={players}
+                    players={enrichedPlayers}
                     matches={matches}
                     onRefresh={fetchAll}
                     showToast={showToast}
