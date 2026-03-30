@@ -1,5 +1,14 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { createClient } from "@supabase/supabase-js";
+import {
+  ResponsiveContainer,
+  LineChart,
+  Line,
+  XAxis,
+  YAxis,
+  Tooltip,
+  Legend,
+} from "recharts";
 
 /* ╔══════════════════════════════════════════════╗
    ║  PICKLERANK  —  Supabase-connected           ║
@@ -42,7 +51,21 @@ const C = {
   white: "#FFFFFF",
 };
 
-const K = 32;
+/* ── Rating helpers ── */
+const MIN_RANKED_MATCHES = 10;
+
+const getK = (matchCount) => {
+  if (matchCount < 10) return 64;
+  if (matchCount >= 30) return 24;
+  return Math.round(64 - ((matchCount - 10) / 20) * 40);
+};
+
+const favoredSuppression = (gap, margin) => {
+  if (gap <= 200) return 1;
+  const gapPenalty = Math.min(1, (gap - 200) / 200);
+  const marginRelief = Math.max(0, margin - 0.5) * 2;
+  return Math.max(0, 1 - gapPenalty * (1 - marginRelief));
+};
 
 const makeInitials = (name) =>
   name
@@ -54,8 +77,14 @@ const makeInitials = (name) =>
     .padEnd(2, name[1]?.toUpperCase() ?? "X");
 
 /**
- * Replay all matches chronologically to derive elo, wins, losses,
- * streak, pt_for, pt_against — the matches table is the single source of truth.
+ * Replay all matches chronologically — matches table is the source of truth.
+ *
+ * Fixes over plain Elo:
+ *  1. Dynamic K-factor: 64 for first 10 games, ramps to 24 by 30 games.
+ *  2. Point-differential scaling: 11-10 win counts far less than 11-2.
+ *  3. Partner adjustment: weaker partner gains more, stronger gains less.
+ *  4. Gap suppression: favored team (>200 gap) gains ~0 unless blowout margin.
+ *  5. Confidence ranking: Elo − 2·(σ/√n) so veterans outrank untested players.
  */
 const derivePlayerStats = (rawPlayers, matches) => {
   const stats = {};
@@ -67,12 +96,24 @@ const derivePlayerStats = (rawPlayers, matches) => {
       streak: 0,
       pt_for: 0,
       pt_against: 0,
+      deltas: [],
     };
   });
+
+  const nameById = {};
+  rawPlayers.forEach((p) => { nameById[p.id] = p.name; });
 
   const sorted = [...matches].sort(
     (a, b) => new Date(a.played_at) - new Date(b.played_at) || a.id - b.id,
   );
+
+  const snapshot = () => {
+    const pt = {};
+    rawPlayers.forEach((p) => { pt[p.name] = stats[p.id].elo; });
+    return pt;
+  };
+
+  const timeline = [{ date: sorted[0]?.played_at ?? new Date().toISOString(), ...snapshot() }];
 
   sorted.forEach((m) => {
     const sa = [stats[m.t1p1], stats[m.t1p2]];
@@ -82,27 +123,71 @@ const derivePlayerStats = (rawPlayers, matches) => {
     const avgA = (sa[0].elo + sa[1].elo) / 2;
     const avgB = (sb[0].elo + sb[1].elo) / 2;
     const expA = 1 / (1 + Math.pow(10, (avgB - avgA) / 400));
-    const deltaA = Math.round(K * ((m.winner === 1 ? 1 : 0) - expA));
-    const deltaB = Math.round(K * ((m.winner === 2 ? 1 : 0) - (1 - expA)));
 
-    sa.forEach((s) => {
-      s.elo = Math.max(100, s.elo + deltaA);
-      if (m.winner === 1) { s.wins++; s.streak++; }
-      else { s.losses++; s.streak = 0; }
-      s.pt_for += m.score1;
-      s.pt_against += m.score2;
-    });
+    const winScore = Math.max(m.score1, m.score2);
+    const loseScore = Math.min(m.score1, m.score2);
+    const margin = (winScore - loseScore) / winScore;
+    const marginScale = Math.pow(margin, 0.6);
 
-    sb.forEach((s) => {
-      s.elo = Math.max(100, s.elo + deltaB);
-      if (m.winner === 2) { s.wins++; s.streak++; }
-      else { s.losses++; s.streak = 0; }
-      s.pt_for += m.score2;
-      s.pt_against += m.score1;
-    });
+    const gap = Math.abs(avgA - avgB);
+    const aFavored = avgA > avgB;
+
+    const updateTeam = (team, teamAvg, won, score, oppScore, rawExp) => {
+      const rawDelta = (won ? 1 : 0) - rawExp;
+      const isFavored = (team === sa) ? aFavored : !aFavored;
+      const suppress = isFavored && won ? favoredSuppression(gap, margin) : 1;
+
+      team.forEach((s) => {
+        const k = getK(s.wins + s.losses);
+        const partnerAdj = Math.max(
+          0.5,
+          Math.min(1.5, 1 + (teamAvg - s.elo) / 400),
+        );
+        const delta = Math.round(
+          k * rawDelta * marginScale * suppress * partnerAdj,
+        );
+        s.elo = Math.max(100, s.elo + delta);
+        s.deltas.push(delta);
+        if (won) { s.wins++; s.streak++; }
+        else { s.losses++; s.streak = 0; }
+        s.pt_for += score;
+        s.pt_against += oppScore;
+      });
+    };
+
+    updateTeam(sa, avgA, m.winner === 1, m.score1, m.score2, expA);
+    updateTeam(sb, avgB, m.winner === 2, m.score2, m.score1, 1 - expA);
+
+    timeline.push({ date: m.played_at, ...snapshot() });
   });
 
-  return rawPlayers.map((p) => ({ ...p, ...stats[p.id] }));
+  const players = rawPlayers.map((p) => {
+    const s = stats[p.id];
+    const n = s.wins + s.losses;
+    let sigma = 100;
+    if (n >= 3) {
+      const mean = s.deltas.reduce((a, b) => a + b, 0) / n;
+      sigma = Math.sqrt(
+        s.deltas.reduce((a, d) => a + (d - mean) ** 2, 0) / (n - 1),
+      );
+      sigma = Math.max(sigma, 30);
+    }
+    const confidence =
+      n > 0 ? Math.round(s.elo - 2 * (sigma / Math.sqrt(n))) : 0;
+    return {
+      ...p,
+      elo: s.elo,
+      wins: s.wins,
+      losses: s.losses,
+      streak: s.streak,
+      pt_for: s.pt_for,
+      pt_against: s.pt_against,
+      confidence,
+      provisional: n < MIN_RANKED_MATCHES,
+    };
+  });
+
+  return { players, timeline };
 };
 
 /* ── Avatar ── */
@@ -298,7 +383,12 @@ function GlobalCSS() {
    LEADERBOARD
 ══════════════════════════════════════════════ */
 function TabLeaderboard({ players }) {
-  const sorted = [...players].sort((a, b) => b.elo - a.elo);
+  const sorted = [...players].sort((a, b) => {
+    if (a.provisional !== b.provisional) return a.provisional ? 1 : -1;
+    return b.confidence - a.confidence;
+  });
+  const firstProvisionalIndex = sorted.findIndex((p) => p.provisional);
+  const qualified = sorted.filter((p) => !p.provisional);
   const maxElo = sorted[0]?.elo ?? 1200;
   const minElo = sorted[sorted.length - 1]?.elo ?? 1200;
   const span = Math.max(maxElo - minElo, 1);
@@ -310,7 +400,7 @@ function TabLeaderboard({ players }) {
 
   return (
     <div style={{ padding: "0 0 28px" }}>
-      {sorted.length >= 3 && (
+      {qualified.length >= 3 && (
         <div style={{ padding: "20px 16px 8px" }}>
           <Card
             style={{
@@ -330,9 +420,9 @@ function TabLeaderboard({ players }) {
                 gap: 6,
               }}
             >
-              <PodiumCard p={sorted[1]} m={medals[1]} height={100} />
-              <PodiumCard p={sorted[0]} m={medals[0]} height={130} />
-              <PodiumCard p={sorted[2]} m={medals[2]} height={80} />
+              <PodiumCard p={qualified[1]} m={medals[1]} height={100} />
+              <PodiumCard p={qualified[0]} m={medals[0]} height={130} />
+              <PodiumCard p={qualified[2]} m={medals[2]} height={80} />
             </div>
           </Card>
         </div>
@@ -349,144 +439,177 @@ function TabLeaderboard({ players }) {
           const total = p.wins + p.losses;
           const wr = total ? Math.round((p.wins / total) * 100) : 0;
           const barW = 12 + ((p.elo - minElo) / span) * 72;
-          const m = medals[i];
+          const m = p.provisional ? null : medals[qualified.indexOf(p)];
           const diff = (p.pt_for ?? 0) - (p.pt_against ?? 0);
           return (
-            <Card
-              key={p.id}
-              className={`fu s${Math.min(i + 1, 6)}`}
-              style={{
-                marginBottom: 8,
-                padding: "12px 14px",
-                display: "flex",
-                alignItems: "center",
-                gap: 12,
-                border: m
-                  ? `1.5px solid ${m.color}55`
-                  : `1px solid ${C.cardBorder}`,
-                background: m
-                  ? `linear-gradient(90deg, ${m.light}70, ${C.card})`
-                  : C.card,
-              }}
-            >
-              <div
-                style={{
-                  width: 28,
-                  flexShrink: 0,
-                  textAlign: "center",
-                  fontFamily: "'Barlow Condensed'",
-                  fontWeight: 900,
-                  fontSize: m ? 22 : 17,
-                  color: m ? m.color : C.textMuted,
-                }}
-              >
-                {i + 1}
-              </div>
-              <Avatar av={p.av} size={44} ring={i === 0} />
-              <div style={{ flex: 1, minWidth: 0 }}>
+            <div key={p.id}>
+              {firstProvisionalIndex === i && (
                 <div
                   style={{
                     display: "flex",
                     alignItems: "center",
-                    gap: 6,
-                    marginBottom: 4,
-                  }}
-                >
-                  <span
-                    style={{
-                      fontFamily: "'Barlow Condensed'",
-                      fontWeight: 800,
-                      fontSize: 17,
-                      color: C.text,
-                    }}
-                  >
-                    {p.name}
-                  </span>
-                  {p.streak >= 3 && (
-                    <Pill color={C.yellow} bg={C.yellowLight}>
-                      🔥 {p.streak}
-                    </Pill>
-                  )}
-                </div>
-                <div
-                  style={{
-                    display: "flex",
                     gap: 10,
-                    fontSize: 12,
-                    marginBottom: 6,
-                    flexWrap: "wrap",
+                    margin: "14px 2px 10px",
                   }}
                 >
-                  <span style={{ color: C.green, fontWeight: 600 }}>
-                    {p.wins}W
-                  </span>
-                  <span style={{ color: C.red, fontWeight: 600 }}>
-                    {p.losses}L
-                  </span>
-                  {total > 0 && <span style={{ color: C.textSub }}>{wr}%</span>}
-                  {total > 0 && (
-                    <span style={{ color: C.textSub }}>
-                      {p.pt_for ?? 0}f / {p.pt_against ?? 0}a
-                    </span>
-                  )}
-                  {total > 0 && (
-                    <span
-                      style={{
-                        color: diff >= 0 ? C.green : C.red,
-                        fontWeight: 600,
-                      }}
-                    >
-                      {diff >= 0 ? "+" : ""}
-                      {diff}
-                    </span>
-                  )}
-                </div>
-                <div
-                  style={{
-                    height: 4,
-                    background: C.surface,
-                    borderRadius: 2,
-                    overflow: "hidden",
-                  }}
-                >
+                  <div style={{ flex: 1, height: 1, background: C.divider }} />
                   <div
                     style={{
-                      width: `${barW}%`,
-                      height: "100%",
-                      borderRadius: 2,
-                      transition: "width .6s ease",
-                      background: m
-                        ? `linear-gradient(90deg, ${m.color}, ${m.color}88)`
-                        : `linear-gradient(90deg, ${C.primary}, ${C.primaryMid})`,
+                      fontFamily: "'Barlow Condensed'",
+                      fontWeight: 700,
+                      fontSize: 11,
+                      letterSpacing: "0.08em",
+                      textTransform: "uppercase",
+                      color: C.textMuted,
+                      whiteSpace: "nowrap",
                     }}
-                  />
+                  >
+                    Unlock ranking by playing more than 10 matches
+                  </div>
+                  <div style={{ flex: 1, height: 1, background: C.divider }} />
                 </div>
-              </div>
-              <div style={{ flexShrink: 0, textAlign: "right" }}>
+              )}
+              <Card
+                className={`fu s${Math.min(i + 1, 6)}`}
+                style={{
+                  marginBottom: 8,
+                  padding: "12px 14px",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 12,
+                  opacity: p.provisional ? 0.7 : 1,
+                  border: m
+                    ? `1.5px solid ${m.color}55`
+                    : `1px solid ${C.cardBorder}`,
+                  background: m
+                    ? `linear-gradient(90deg, ${m.light}70, ${C.card})`
+                    : C.card,
+                }}
+              >
                 <div
                   style={{
+                    width: 28,
+                    flexShrink: 0,
+                    textAlign: "center",
                     fontFamily: "'Barlow Condensed'",
                     fontWeight: 900,
-                    fontSize: 28,
-                    lineHeight: 1,
-                    color: m ? m.color : C.primary,
+                    fontSize: m ? 22 : 17,
+                    color: m ? m.color : C.textMuted,
                   }}
                 >
-                  {p.elo}
+                  {i + 1}
                 </div>
-                <div
-                  style={{
-                    fontSize: 9,
-                    color: C.textMuted,
-                    letterSpacing: "0.1em",
-                    textTransform: "uppercase",
-                    marginTop: 2,
-                  }}
-                >
-                  ELO
+                <Avatar av={p.av} size={44} ring={!!m && qualified.indexOf(p) === 0} />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      marginBottom: 4,
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontFamily: "'Barlow Condensed'",
+                        fontWeight: 800,
+                        fontSize: 17,
+                        color: C.text,
+                      }}
+                    >
+                      {p.name}
+                    </span>
+                    {p.provisional && (
+                      <Pill color={C.textMuted} bg={C.surface}>
+                        NEW
+                      </Pill>
+                    )}
+                    {p.streak >= 3 && (
+                      <Pill color={C.yellow} bg={C.yellowLight}>
+                        🔥 {p.streak}
+                      </Pill>
+                    )}
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      gap: 10,
+                      fontSize: 12,
+                      marginBottom: 6,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span style={{ color: C.green, fontWeight: 600 }}>
+                      {p.wins}W
+                    </span>
+                    <span style={{ color: C.red, fontWeight: 600 }}>
+                      {p.losses}L
+                    </span>
+                    {total > 0 && <span style={{ color: C.textSub }}>{wr}%</span>}
+                    {total > 0 && (
+                      <span style={{ color: C.textSub }}>
+                        {p.pt_for ?? 0}f / {p.pt_against ?? 0}a
+                      </span>
+                    )}
+                    {total > 0 && (
+                      <span
+                        style={{
+                          color: diff >= 0 ? C.green : C.red,
+                          fontWeight: 600,
+                        }}
+                      >
+                        {diff >= 0 ? "+" : ""}
+                        {diff}
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    style={{
+                      height: 4,
+                      background: C.surface,
+                      borderRadius: 2,
+                      overflow: "hidden",
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${barW}%`,
+                        height: "100%",
+                        borderRadius: 2,
+                        transition: "width .6s ease",
+                        background: m
+                          ? `linear-gradient(90deg, ${m.color}, ${m.color}88)`
+                          : `linear-gradient(90deg, ${C.primary}, ${C.primaryMid})`,
+                      }}
+                    />
+                  </div>
                 </div>
-              </div>
-            </Card>
+                <div style={{ flexShrink: 0, textAlign: "right" }}>
+                  <div
+                    style={{
+                      fontFamily: "'Barlow Condensed'",
+                      fontWeight: 900,
+                      fontSize: 28,
+                      lineHeight: 1,
+                      color: m ? m.color : C.primary,
+                    }}
+                  >
+                    {p.elo}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 9,
+                      color: C.textMuted,
+                      letterSpacing: "0.1em",
+                      textTransform: "uppercase",
+                      marginTop: 2,
+                    }}
+                  >
+                    ELO
+                  </div>
+                </div>
+              </Card>
+            </div>
           );
         })}
       </div>
@@ -1233,7 +1356,7 @@ function TabPlayers({ players, matches, onRefresh, showToast }) {
     await onRefresh();
   };
 
-  const sorted = [...players].sort((a, b) => b.elo - a.elo);
+  const sorted = [...players].sort((a, b) => b.confidence - a.confidence);
 
   return (
     <div style={{ padding: "16px 16px 32px" }}>
@@ -1295,7 +1418,7 @@ function TabPlayers({ players, matches, onRefresh, showToast }) {
             lineHeight: 1.5,
           }}
         >
-          New players start at 1200 ELO. Add everyone before logging matches.
+          New players start at 1200 ELO. Rankings stabilize after {MIN_RANKED_MATCHES}+ matches.
         </div>
       </Card>
 
@@ -1356,7 +1479,7 @@ function TabPlayers({ players, matches, onRefresh, showToast }) {
                 }}
               >
                 <span style={{ color: C.primary, fontWeight: 700 }}>
-                  {p.elo} ELO
+                  {p.elo} ELO{p.provisional ? " · provisional" : ""}
                 </span>
                 {total > 0 ? (
                   <>
@@ -1419,8 +1542,8 @@ function TabPlayers({ players, matches, onRefresh, showToast }) {
    OVERVIEW
 ══════════════════════════════════════════════ */
 function TabOverview({ players, matches, setTab }) {
-  const sorted = [...players].sort((a, b) => b.elo - a.elo);
-  const top = sorted[0];
+  const sorted = [...players].sort((a, b) => b.confidence - a.confidence);
+  const top = sorted.find((p) => !p.provisional) ?? sorted[0];
   const totalGames = matches.length;
   const totalPts = players.reduce((s, p) => s + (p.pt_for ?? 0), 0);
   const mostActive = [...players].sort(
@@ -1906,11 +2029,255 @@ function AdminLock({ onUnlock }) {
 }
 
 /* ══════════════════════════════════════════════
+   TRENDS
+══════════════════════════════════════════════ */
+const CHART_COLORS = [
+  "#2563EB", "#DC2626", "#16A34A", "#D97706", "#7C3AED",
+  "#DB2777", "#0891B2", "#4F46E5", "#CA8A04", "#059669",
+  "#E11D48", "#0D9488", "#9333EA", "#C2410C", "#2DD4BF",
+];
+
+function TrendsTooltip({ active, payload, label, visibleNames, isRank }) {
+  if (!active || !payload?.length) return null;
+  const filtered = payload.filter(
+    (e) => e.value != null && visibleNames?.has(e.dataKey),
+  );
+  if (!filtered.length) return null;
+  const d = new Date(label);
+  const dateStr = d.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+  const items = isRank
+    ? [...filtered].sort((a, b) => a.value - b.value)
+    : [...filtered].sort((a, b) => b.value - a.value);
+  return (
+    <div
+      style={{
+        background: C.card,
+        border: `1px solid ${C.cardBorder}`,
+        borderRadius: 10,
+        padding: "10px 14px",
+        boxShadow: "0 4px 16px rgba(0,0,0,.12)",
+      }}
+    >
+      <div
+        style={{
+          fontFamily: "'Barlow Condensed'",
+          fontWeight: 700,
+          fontSize: 12,
+          color: C.textMuted,
+          marginBottom: 6,
+        }}
+      >
+        {dateStr}
+      </div>
+      {items.map((entry) => (
+        <div
+          key={entry.dataKey}
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            gap: 16,
+            fontSize: 13,
+            fontWeight: 600,
+            color: entry.color,
+            lineHeight: 1.7,
+          }}
+        >
+          <span>{entry.dataKey}</span>
+          <span>{isRank ? `#${entry.value}` : entry.value}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function TabTrends({ players, timeline }) {
+  const sorted = [...players].sort((a, b) => b.confidence - a.confidence);
+  const names = sorted.map((p) => p.name);
+  const defaultOn = new Set(sorted.slice(0, 3).map((p) => p.name));
+  const [visible, setVisible] = useState(defaultOn);
+  const [mode, setMode] = useState("elo");
+
+  const toggle = (name) =>
+    setVisible((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+
+  const rankTimeline = useMemo(() => {
+    if (!timeline.length) return [];
+    return timeline.map((pt) => {
+      const ranked = [...names]
+        .filter((n) => pt[n] != null)
+        .sort((a, b) => pt[b] - pt[a]);
+      const entry = { date: pt.date };
+      ranked.forEach((n, i) => { entry[n] = i + 1; });
+      return entry;
+    });
+  }, [timeline, names]);
+
+  if (timeline.length < 2) {
+    return (
+      <div style={{ padding: "16px" }}>
+        <EmptyState icon="📈" text="Play some matches to see trends!" />
+      </div>
+    );
+  }
+
+  const isRank = mode === "rank";
+  const data = isRank ? rankTimeline : timeline;
+
+  return (
+    <div style={{ padding: "16px 16px 28px" }}>
+      {/* Mode toggle */}
+      <div
+        style={{
+          display: "flex",
+          gap: 0,
+          marginBottom: 14,
+          background: C.surface,
+          borderRadius: 10,
+          padding: 3,
+          width: "fit-content",
+        }}
+      >
+        {[
+          { id: "elo", label: "Elo" },
+          { id: "rank", label: "Rank" },
+        ].map((m) => (
+          <button
+            key={m.id}
+            onClick={() => setMode(m.id)}
+            className="press"
+            style={{
+              padding: "7px 20px",
+              borderRadius: 8,
+              fontFamily: "'Barlow Condensed'",
+              fontWeight: 800,
+              fontSize: 14,
+              letterSpacing: "0.04em",
+              border: "none",
+              background: mode === m.id ? C.card : "transparent",
+              color: mode === m.id ? C.primary : C.textMuted,
+              boxShadow: mode === m.id ? "0 1px 4px rgba(0,0,0,.1)" : "none",
+              transition: "all .15s ease",
+            }}
+          >
+            {m.label}
+          </button>
+        ))}
+      </div>
+
+      <SectionTitle>{isRank ? "Rank Over Time" : "Elo Over Time"}</SectionTitle>
+
+      {/* Player chips */}
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          gap: 6,
+          marginBottom: 12,
+        }}
+      >
+        {sorted.map((p, idx) => {
+          const color = CHART_COLORS[idx % CHART_COLORS.length];
+          const on = visible.has(p.name);
+          return (
+            <button
+              key={p.id}
+              onClick={() => toggle(p.name)}
+              className="press"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 5,
+                padding: "5px 10px",
+                borderRadius: 99,
+                fontSize: 12,
+                fontFamily: "'Barlow Condensed'",
+                fontWeight: 700,
+                border: `1.5px solid ${on ? color : C.cardBorder}`,
+                background: on ? color + "18" : C.surface,
+                color: on ? color : C.textMuted,
+                opacity: on ? 1 : 0.55,
+                transition: "all .15s ease",
+              }}
+            >
+              <span
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: "50%",
+                  background: on ? color : C.textMuted,
+                  flexShrink: 0,
+                }}
+              />
+              {p.name}
+            </button>
+          );
+        })}
+      </div>
+
+      <Card style={{ padding: "16px 8px 8px" }}>
+        <ResponsiveContainer width="100%" height={300}>
+          <LineChart data={data}>
+            <XAxis
+              dataKey="date"
+              tickFormatter={(v) => {
+                const d = new Date(v);
+                return `${d.getMonth() + 1}/${d.getDate()}`;
+              }}
+              tick={{ fontSize: 11, fill: C.textMuted }}
+              tickLine={false}
+              axisLine={{ stroke: C.divider }}
+              minTickGap={30}
+            />
+            <YAxis
+              domain={isRank ? ["auto", 1] : ["auto", "auto"]}
+              reversed={isRank}
+              tick={{ fontSize: 11, fill: C.textMuted }}
+              tickLine={false}
+              axisLine={false}
+              width={30}
+              allowDecimals={false}
+              tickFormatter={isRank ? (v) => `#${v}` : undefined}
+            />
+            <Tooltip
+              content={
+                <TrendsTooltip visibleNames={visible} isRank={isRank} />
+              }
+            />
+            {sorted.map((p, idx) => (
+              <Line
+                key={p.name}
+                type={isRank ? "stepAfter" : "monotone"}
+                dataKey={p.name}
+                stroke={CHART_COLORS[idx % CHART_COLORS.length]}
+                strokeWidth={2.5}
+                dot={false}
+                activeDot={{ r: 4, strokeWidth: 0 }}
+                hide={!visible.has(p.name)}
+              />
+            ))}
+          </LineChart>
+        </ResponsiveContainer>
+      </Card>
+    </div>
+  );
+}
+
+/* ══════════════════════════════════════════════
    BOTTOM NAV
 ══════════════════════════════════════════════ */
 const TABS = [
   { id: "home", icon: "⚡", label: "Home" },
   { id: "leaderboard", icon: "🏆", label: "Ranks" },
+  { id: "trends", icon: "📈", label: "Trends" },
   { id: "chemistry", icon: "🤝", label: "Chemistry" },
   { id: "history", icon: "📋", label: "History" },
   { id: "log", icon: "➕", label: "Log" },
@@ -2017,7 +2384,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState({ msg: "", type: "success" });
 
-  const enrichedPlayers = useMemo(
+  const { players: enrichedPlayers, timeline } = useMemo(
     () => derivePlayerStats(players, matches),
     [players, matches],
   );
@@ -2202,6 +2569,12 @@ export default function App() {
               )}
               {tab === "leaderboard" && (
                 <TabLeaderboard players={enrichedPlayers} />
+              )}
+              {tab === "trends" && (
+                <TabTrends
+                  players={enrichedPlayers}
+                  timeline={timeline}
+                />
               )}
               {tab === "chemistry" && (
                 <TabChemistry matches={matches} players={enrichedPlayers} />
